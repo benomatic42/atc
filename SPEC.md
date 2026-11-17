@@ -144,7 +144,7 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | command | does |
 | --- | --- |
 | `atc ready [-p N] [--all]` | lists priority items at level ≤ N (default 1) that are not claimed, blocked or closed, by level then topic. `--all` also shows the others, with their state. |
-| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. Also prints `style:` lines, which do not change the exit status: per TODO file, how many prose lines are over 79 columns, and each open question without `- [n]` options. |
+| `atc check` | reports entries without a `Status:` line, `blocked-by` refs that do not resolve, priority items that match no entry, and claims on refs that no longer resolve. Exits 1 if it finds any. Run it after each edit to a TODO file. Also prints `style:` lines, which do not change the exit status: per TODO file, how many prose lines are over 79 columns, and each open question without `- [n]` options; and the doc lines of [Docs](#docs). |
 | `atc claim REF --as NAME` | claims an entry. Do this before you start on it. |
 | `atc release REF --as NAME` | gives a claim back. |
 | `atc done REF WHY... --as NAME` | sets `Status: done WHY`. Refuses a closed entry. |
@@ -163,6 +163,8 @@ without it. Paths are absolute or relative to `$TASKS_DIR`.
 | `atc unmute TOPIC [--why TEXT] [--as NAME]` | ends a mute or hide; with `--why`, the view shows "unmuted by NAME: TEXT" for a day. |
 | `atc attention [--json]` | the live pin, mute and hide records, with their ends. |
 | `atc branches [REPO...] [--json]` | per repo under `$ATC_SRC` (default `/opt/workspace/src/d`, the ones with a `local/` dir): each open PR of ours (by us, from our fork, or with a local branch named like its head) with its slug (`<repo>#<n>-<words>`), head `owner:branch` and sha, the local push branch and its worktree (flagged if not at `local/<branch>[--pr<N>]`), `equal` / `ahead N` / `behind N` / `diverged N/M` vs GitHub (`?` if the GitHub head is not fetched), dirty files and commits behind the base (as of the last fetch); then worktree branches not tied to an open PR (`scratch` for `stack/*`, `tmp/*`). Read-only: one `gh pr list` per repo (`ATC_GH` overrides `gh`), no fetch. `--json`: one object per row. |
+| `atc docs [TOPIC] [--all] [--json]` | each topic's docs from their headers (see [Docs](#docs)): current and draft first, newest `Updated:` first, then docs without a header; superseded and done on one short line each (`--all`: in full); the docs under `archive/` as a count. Read-only. |
+| `atc mv OLD NEW... [--map FILE] [--dry-run] [--skip-dirty] [--despite-claims] --as NAME` | renames docs or dirs inside topics (pairs, or `OLD<TAB>NEW` lines in FILE) and rewrites the links to them; see [Docs](#docs). |
 | `atc archive TOPIC [--name NAME] --as NAME` | moves a finished topic to `archive/NAME/`; see [Archive](#archive). |
 | `atc unarchive NAME --as NAME` | moves it back to its topic. |
 
@@ -283,6 +285,60 @@ An event belongs to a topic by its ref (the tool kinds), or by the first path co
 file it touched (`commit`); a commit outside every topic counts for none. Nothing is stored: the
 score is computed again on each call, from `atc log`. Priority is not in the score; to keep a
 topic on top, pin it. The half-life and weights are first guesses, printed so they can be tuned.
+
+## Docs
+
+Files beside a topic's `TODO.md` that are not `TODO.md` are docs: notes, plans, designs, handoffs,
+reports. Proposal and reasons: `atc/docs-hygiene/2026-11-13--proposal.md` in the task notes.
+
+- **Name:** `YYYY-MM-DD--<name>.md`, the date being the day the doc was started, never changed;
+  `<name>` lowercase kebab-case (`[a-z0-9.+-]`), its kind first: `2026-11-04--handoff-az.md`,
+  `2026-10-01--plan-seed.md`, `2026-11-10--pr-core-ctas.md`.
+- **Exempt:** `TODO.md`, `README.md`, `SKILL.md`; `issues/<n>.md` and `prs/<n>.md`; `reviews/`,
+  `board/`, the top-level `archive/`; files in a dated dir (`<date>/`, `<date>--<name>/`) or under
+  `<topic>/archive/`; paths matched by a glob in `$TASKS_DIR/.docs-ignore` (generated files,
+  copies of other trees); anything not `.md`.
+- **Header**, the lines right after the `# title`:
+
+  ```
+  Status: draft | current | superseded by <path> | done | archived
+  Kind: living | snapshot
+  Updated: YYYY-MM-DD
+  Supersedes: <path>          (when it replaces a doc)
+  Links: frozen               (optional: paths here are data, e.g. a rename plan)
+  ```
+
+  A partial supersession stays `current` with a note after `;`. Paste-ready text (a name with
+  `--pr-`, `--issue-`, `--commit-`) has no header.
+- **Living vs snapshot:** a living doc is edited in place (bump `Updated:`); a snapshot is true as
+  of its date and only its `Status:` changes. When a reader of the old text would act wrongly,
+  start a new dated doc: `Supersedes:` in it, `superseded by` in the old one, in one commit.
+- **Archive:** `<topic>/archive/` holds docs whose status is `archived` (superseded or done for
+  14 days, no open entry links them), moved there with `atc mv`.
+
+`atc check` prints, as `style:` lines (no exit 1), for docs added since `$ATC_DOCS_SINCE`
+(default 2026-11-17) and every doc already named `YYYY-MM-DD--*.md`: an undated name; a header
+without `Status:`, `Kind:` or `Updated:`, or with values outside the lists; a current or draft
+snapshot with a commit after its date (moves and link rewrites do not count); an `archived` doc
+outside `archive/`. For every doc: a supersession whose path does not resolve or whose other side
+does not point back, and a doc under `archive/` whose status is not `archived`. For those docs and
+every `TODO.md` and `README.md` (not `Links: frozen`): links to task-notes docs or dirs that do not
+exist (markdown links and backticked paths ending in `.md` or `/`; `file:line` and source-repo
+paths are skipped).
+
+`atc mv` refuses: an OLD that is not tracked or has uncommitted changes; a NEW that exists; a topic
+dir, a topic's `TODO.md`, `atc/claims.log`, paths under `archive/`, `board/` or (without
+`--reviews`) `reviews/`; a topic in which another agent holds a claim (unless `--despite-claims`,
+after they committed and paused); files it would rewrite that have uncommitted changes (unless
+`--skip-dirty`, which leaves them and lists them). It makes two commits, both with a `Docs-mv:
+<topics>` trailer: the `git mv`s alone (so `git log --follow` sees pure renames; the body lists
+`old<TAB>new`), then the link rewrites. Rewritten in every tracked text file of the tree, reviews
+included: `/opt/workspace/state/tasks/<p>`, `state/tasks/<p>`, tree-relative `<topic>/<p>`, and
+paths relative to the file (also inside a moved file, re-expressed from its new place). Not
+rewritten: `.jsonl` and `.log` files (run records), `Links: frozen` docs, bare names that do not
+resolve from the file's dir. Never edited: files outside the tree; `atc mv` lists the hits in
+`$ATC_CONFIG` (default `/opt/workspace/config`) and on branch `workboard` (`board/`) for their
+owners. `--dry-run` prints the plan and the refusals and changes nothing.
 
 ## Archive
 

@@ -27,6 +27,9 @@
   atc unarchive NAME --as NAME       move it back
   atc spaces sync --dry-run          plan herdr workspaces per topic group (prints only)
   atc branches [REPO...] [--json]    open PRs vs their local push branch and worktree (read-only)
+  atc docs [TOPIC] [--all] [--json]  a topic's docs from their headers: current first (SPEC "Docs")
+  atc mv OLD NEW... [--map FILE] [--dry-run] --as NAME
+                                     rename docs or dirs with git mv and rewrite the links to them
 
 Every command that writes the task notes also commits what it wrote; pin, mute and hide write
 $ATC_STATE_DIR/attention.json, no git. REF is `<topic>/<date>: <title>`, as in
@@ -269,7 +272,7 @@ def repo_path(p):
     return str(full.relative_to(root))
 
 
-def commit(paths, msg, agent):
+def commit(paths, msg, agent, trailers=()):
     """Commit only these paths, so other agents' half-written files stay out of the commit."""
     rel = [repo_path(str(p)) for p in paths]
     for r in rel:
@@ -279,7 +282,20 @@ def commit(paths, msg, agent):
             git("--literal-pathspecs", "add", "--", r)
         if git("--literal-pathspecs", "diff", "--cached", "--quiet", "--", r, check=False).returncode == 0:
             sys.exit(f"atc: nothing to commit in {r}")
-    p = git("--literal-pathspecs", "commit", "-q", "-m", msg, "--trailer", f"Agent: {agent}", "--", *rel, check=False)
+    extra = [x for t in trailers for x in ("--trailer", t)]
+    p = git(
+        "--literal-pathspecs",
+        "commit",
+        "-q",
+        "-m",
+        msg,
+        "--trailer",
+        f"Agent: {agent}",
+        *extra,
+        "--",
+        *rel,
+        check=False,
+    )
     if p.returncode:
         sys.exit(f"atc: commit failed:\n{(p.stdout + p.stderr).strip()}")
     print(f"{git('rev-parse', '--short', 'HEAD').stdout.strip()} {msg.splitlines()[0]}")
@@ -949,6 +965,9 @@ def cmd_check(_):
     for e in entries:
         if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and not question_options(e):
             print(f"style: {e.topic}/TODO.md:{e.line}: question lists no `- [n] …` options: {e.ref}")
+    if git("rev-parse", "--is-inside-work-tree", check=False).returncode == 0:
+        for line in docs_module().lint(ROOT):
+            print(line)
     sys.exit(1 if bad else 0)
 
 
@@ -976,6 +995,31 @@ def question_options(e):
             break
         body.append(line)
     return [x for x in body if re.match(r"^\s*[-*]\s*\[\d+\]\s+", x)]
+
+
+# --- docs (bin/atc_docs.py) ----------------------------------------------------------------------
+
+
+def docs_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("atc_docs", Path(__file__).resolve().with_name("atc_docs.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def cmd_docs(args):
+    require_repo()
+    if args.topic:
+        must_topic(args.topic)
+    docs_module().cmd_docs(args, ROOT)
+
+
+def cmd_mv(args):
+    agent = agent_name(args)
+    require_repo()
+    docs_module().cmd_mv(args, ROOT, agent, read_claims(), commit)
 
 
 # --- herdr spaces (prototype; design: atc/spaces-design.md) --------------------------------------
@@ -1133,7 +1177,12 @@ def relation(repo, local, remote):
 def branch_rows(repo):
     """One row per open PR of ours (by us, or from our fork, or with a local head-named branch), then scratch."""
     name = repo.name
-    _, me = None, gh_owner_repo(git_in(repo, "remote", "get-url", "benomatic42") or git_in(repo, "remote", "get-url", "origin"))[0]
+    _, me = (
+        None,
+        gh_owner_repo(git_in(repo, "remote", "get-url", "benomatic42") or git_in(repo, "remote", "get-url", "origin"))[
+            0
+        ],
+    )
     up_owner, up_repo = gh_owner_repo(
         git_in(repo, "remote", "get-url", "upstream") or git_in(repo, "remote", "get-url", "origin")
     )
@@ -1293,6 +1342,16 @@ def main():
     bp = sub.add_parser("branches")
     bp.add_argument("repos", nargs="*", metavar="REPO", help=f"short names under {SRC} (default: those with local/)")
     bp.add_argument("--json", action="store_true")
+    dp = sub.add_parser("docs")
+    dp.add_argument("topic", nargs="?")
+    dp.add_argument("--all", action="store_true", help="also list superseded, done and archived docs in full")
+    dp.add_argument("--json", action="store_true", help="one JSON object per doc")
+    mv = writer("mv", ("paths", {"nargs": "*", "metavar": "OLD NEW"}))
+    mv.add_argument("--map", help="a file of OLD<TAB>NEW lines")
+    mv.add_argument("--dry-run", action="store_true", help="print the renames and rewrites; change nothing")
+    mv.add_argument("--skip-dirty", action="store_true", help="leave files with uncommitted changes unrewritten")
+    mv.add_argument("--despite-claims", action="store_true", help="move although other agents hold entries there")
+    mv.add_argument("--reviews", action="store_true", help="allow paths under reviews/")
     sp = sub.add_parser("spaces")
     sp.add_argument("action", choices=["sync"])
     sp.add_argument("--dry-run", action="store_true", help="print the plan; change nothing")
@@ -1329,6 +1388,10 @@ def main():
         cmd_branches(args)
     elif args.cmd == "spaces":
         cmd_spaces(args)
+    elif args.cmd == "docs":
+        cmd_docs(args)
+    elif args.cmd == "mv":
+        cmd_mv(args)
     else:
         cmd_attention(args)
 
