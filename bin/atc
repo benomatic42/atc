@@ -469,6 +469,23 @@ def wrap_text(text, width=WIDTH):
     return "\n".join(out)
 
 
+NOTE_FIELDS = ("Kind", "Parent", "Blocks", "To", "Source", "Card", "Relates")
+
+
+def header_fields(text):
+    """Leading `Key: value` lines of a note's body whose key is a field (NOTE_FIELDS): ([(key,
+    value)], the rest). They go right under `Status:`, as fields; wrapped as prose they are lost."""
+    lines = text.splitlines()
+    out, i = [], 0
+    while i < len(lines):
+        m = re.match(r"^([A-Z][a-z]+): (\S.*?)\s*$", lines[i])
+        if not m or m[1] not in NOTE_FIELDS:
+            break
+        out.append((m[1], m[2]))
+        i += 1
+    return out, "\n".join(lines[i:])
+
+
 def cmd_note(args):
     agent = agent_name(args)
     require_repo()
@@ -493,9 +510,18 @@ def cmd_note(args):
     date = datetime.now().date().isoformat()
     if any(e.date == date and e.title.lower() == title.lower() for e in parse(path)[0]):
         sys.exit(f"atc: {args.topic}/{date}: {title} exists")
-    body = "" if sys.stdin.isatty() else wrap_text(sys.stdin.read().strip())
-    refuse_bare(f"{title}\n{body}", "note", args)
-    fields = "".join(f"{k}: {v}\n" for k, v in getattr(args, "fields", []))
+    raw = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+    head, raw = header_fields(raw)  # `Kind: question` etc. at the top of the body are fields, not prose
+    body = wrap_text(raw.strip())
+    flags = [(k, getattr(args, k.lower(), None)) for k in ("Kind", "Parent", "Blocks")]
+    pairs = list(getattr(args, "fields", [])) + [(k, v) for k, v in flags if v] + head
+    seen, uniq = set(), []
+    for k, v in pairs:  # one line per key, the first wins (a flag over the same key in the body)
+        if k not in seen:
+            seen.add(k)
+            uniq.append((k, v))
+    refuse_bare(f"{title}\n{body}\n" + "\n".join(v for _, v in uniq), "note", args)
+    fields = "".join(f"{k}: {v}\n" for k, v in uniq)
     entry = f"## {date}: {title}\n\nStatus: {args.status}\n{fields}" + (f"\n{body}\n" if body else "")
     replace_checked(path, text.rstrip("\n") + "\n\n" + entry, before)
     commit([path], f"chore(tasks): note {args.topic}/{date}: {title}", agent)
@@ -2255,7 +2281,11 @@ def main():
         writer(op, ("ref", {}), ("why", {"nargs": "+"}))
     writer("block", ("ref", {}), ("blockers", {"nargs": "+", "metavar": "REF"}))
     bare = {"action": "store_true", "dest": "allow_bare", "help": "allow bare <repo>#<n> refs"}
-    writer("note", ("topic", {}), ("title", {})).add_argument("--status", default="open")
+    nt = writer("note", ("topic", {}), ("title", {}))
+    nt.add_argument("--status", default="open")
+    nt.add_argument("--kind", help="a Kind: field, e.g. question or request")
+    nt.add_argument("--parent", help="a Parent: field (the entry this one hangs on)")
+    nt.add_argument("--blocks", help="a Blocks: field (what it stops)")
     sub.choices["note"].add_argument("--allow-bare", **bare)
     writer("create", ("topic", {}))
     writer("append", ("ref", {}), ("text", {"nargs": "*"})).add_argument("--allow-bare", **bare)
