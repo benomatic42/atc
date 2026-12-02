@@ -1195,9 +1195,14 @@ def main(argv=None) -> int:
     s5.add_argument("--sources", type=Path, default=None)
     s5.add_argument("--no-plan", action="store_true", help="only commit and retire the plan")
     s5.add_argument("--no-push", action="store_true")
+    for sp in (s, s3, s5):  # who commits: --as NAME, else $TASKS_AGENT (like atc)
+        sp.add_argument("--as", dest="as_", help="your agent name, for the commits' Agent: trailer")
     changes = _changes()
     changes.add_parsers(sub)
     a = p.parse_args(argv)
+    global AGENT
+    if getattr(a, "as_", None):
+        AGENT = a.as_
     a.sources = a.sources or default_sources()
     try:
         if a.cmd in ("changes", "seen"):

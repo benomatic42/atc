@@ -564,7 +564,17 @@ def main():
     c21 = next(wt.glob(f"board/{R}/issue-21--*.md"))
     c21.write_text(c21.read_text().rstrip("\n") + "\n\n## TODO (@owner)\n\n- one more thing\n")
     code, o, _e = board(
-        "update", str(c21.relative_to(wt)), "-m", "#21: a TODO section in the body", "--sources", str(sf)
+        "update",
+        str(c21.relative_to(wt)),
+        "-m",
+        "#21: a TODO section in the body",
+        "--sources",
+        str(sf),
+        "--as",
+        "SOME-AGENT",
+    )
+    check(
+        "update --as: the commit carries that agent", "Agent: SOME-AGENT" in sh("log", "--format=%B", "-3", "workboard")
     )
     plan = json.loads(plan_path.read_text()) if plan_path.exists() else {"ops": []}
     full = [op for op in plan["ops"] if op.get("body", {}).get("mode") == "full"]
