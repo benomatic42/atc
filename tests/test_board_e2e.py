@@ -632,6 +632,43 @@ def main():
         (BIN / "sync-state").is_symlink() and os.readlink(BIN / "sync-state") == "push-board",
     )
 
+    # 8. a landed card edited again after its plan: --landed keeps workboard's newer lines
+    GH[20]["title"] = "Local title"  # the owner settles the earlier collision: GitHub takes the card's title
+    code, o, _e = board("pull", "--sources", str(sf))
+    check("collision settled: the pull is clean again", code == 0)
+    t = c20.read_text()
+    c20.write_text(re.sub(r"## tl;dr\n\n.*?\n\n## ", "## tl;dr\n\nVersion A.\n\n## ", t, count=1, flags=re.DOTALL))
+    code, o, _e = board("update", str(c20.relative_to(wt)), "-m", "#20: tl;dr A", "--sources", str(sf))
+    laptop_plan.write_text(plan_path.read_text())
+    builtins.input = lambda prompt="": "a"
+    try:
+        run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
+    finally:
+        builtins.input = builtins_input
+    check("plan A posted", "Version A." in GH[20]["body"])
+    t = c20.read_text()  # an agent edits the card again, by hand, before any pull
+    c20.write_text(t.replace("Version A.", "Version B, newer.", 1))
+    sh("commit", "-qam", "agent edit after the plan", cwd=wt)
+    GH[20]["projects"][0]["fields"]["Subdomain"] = "Azure"  # and someone changes another line on GitHub
+    code, o, _e = board("pull", "--sources", str(sf), "--landed")
+    t = c20.read_text()
+    check(
+        "--landed on a card edited after the plan: workboard's tl;dr kept, GitHub's other change in",
+        code == 0
+        and "Version B, newer." in t.split("## Board body")[0]
+        and "Version A." not in t.split("## Board body")[0]
+        and "Subdomain: Azure" in t
+        and "edited after the plan" in o,
+    )
+    code, o, _e = board("update", "--replan", "--sources", str(sf))
+    plan2 = json.loads(plan_path.read_text()) if plan_path.exists() else {"ops": []}
+    check(
+        "update --replan: a new plan with the newer tl;dr, pushed, no card commit",
+        code == 0 and any("#20: body" in op["why"] for op in plan2["ops"]) and "ls-remote matches" in o,
+    )
+    code, o, _e = board("update", "--sources", str(sf))
+    check("update with no cards and no --replan: refused", code == 1)
+
     # ---- sync-state allowlist ---------------------------------------------------------------
     blob = "a" * 40
 

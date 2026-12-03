@@ -436,10 +436,12 @@ def merged_already(src: Source) -> bool:
     return r.returncode == 0
 
 
-def merge_mirror(src: Source, count: int, landed: set = frozenset()) -> int:
+def merge_mirror(src: Source, count: int, landed: set = frozenset(), plan_sha: str | None = None) -> int:
     """Merge the source's mirror into workboard. `landed`: card paths a plan just pushed; a
-    conflict inside them takes GitHub's side (it is the result of that push). Any other conflict
-    aborts the merge."""
+    conflict inside them is the result of that push: GitHub's side, unless workboard changed the
+    card after the plan was made (`plan_sha`): then workboard's side wins the conflicting lines
+    (GitHub only holds the plan's older text there) and GitHub's other changes are kept. Any other
+    conflict aborts the merge."""
     ensure_worktree()
     if git("status", "--porcelain", cwd=WORKTREE):
         raise RuntimeError(f"{WORKTREE} has uncommitted changes; commit or stash them first")
@@ -455,14 +457,49 @@ def merge_mirror(src: Source, count: int, landed: set = frozenset()) -> int:
         return 0
     conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=WORKTREE, check=False)
     if conflicts and set(conflicts.splitlines()) <= set(landed):
+        theirs, ours = [], []
         for f in conflicts.splitlines():
-            git("checkout", "--theirs", "--", f, cwd=WORKTREE)
+            edited_after = (
+                bool(plan_sha)
+                and subprocess.run(
+                    ["git", "-C", str(WORKTREE), "diff", "--quiet", plan_sha, "HEAD", "--", f], check=False
+                ).returncode
+                != 0
+            )
+            if edited_after:
+                # per hunk: workboard's lines where both changed, GitHub's elsewhere (git merge-file --ours)
+                stages = {}
+                for n in (1, 2, 3):
+                    r2 = subprocess.run(
+                        ["git", "-C", str(WORKTREE), "show", f":{n}:{f}"], capture_output=True, text=True, check=False
+                    )
+                    stages[n] = r2.stdout if r2.returncode == 0 else ""
+                with tempfile.TemporaryDirectory() as tmp:
+                    paths = []
+                    for n, name in ((2, "ours"), (1, "base"), (3, "theirs")):
+                        fp = Path(tmp) / name
+                        fp.write_text(stages[n])
+                        paths.append(str(fp))
+                    r3 = subprocess.run(
+                        ["git", "merge-file", "-p", "--ours", *paths], capture_output=True, text=True, check=False
+                    )
+                (WORKTREE / f).write_text(r3.stdout)
+                ours.append(f)
+            else:
+                git("checkout", "--theirs", "--", f, cwd=WORKTREE)
+                theirs.append(f)
             git("add", "--", f, cwd=WORKTREE)
         git("commit", "-q", "--no-edit", cwd=WORKTREE)
-        print(
-            f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} merged {src.mirror} into {BRANCH}; "
-            f"GitHub's side kept for the pushed cards: {', '.join(conflicts.splitlines())}"
-        )
+        sha = git("rev-parse", "--short", "HEAD", cwd=WORKTREE)
+        if theirs:
+            print(
+                f"{sha} merged {src.mirror} into {BRANCH}; GitHub's side kept for the pushed cards: {', '.join(theirs)}"
+            )
+        if ours:
+            print(
+                f"{sha} merged {src.mirror} into {BRANCH}; edited after the plan, workboard's lines kept where both "
+                f"changed (GitHub's other changes in): {', '.join(ours)}"
+            )
         return 0
     git("merge", "--abort", cwd=WORKTREE, check=False)
     print(f"board: merge of {src.mirror} into {BRANCH} conflicts; aborted, nothing changed:", file=sys.stderr)
@@ -955,12 +992,13 @@ def cmd_pull(a) -> int:
         on = git("rev-parse", "--abbrev-ref", "HEAD", cwd=WORKTREE)
         if on != BRANCH:
             raise RuntimeError(f"{WORKTREE} is on {on}, not {BRANCH}; switch back before pulling")
-    worst, landed = 0, set()
+    worst, landed, plan_sha = 0, set(), None
     plan_file = WORKTREE / "board" / "outbox" / "plan.json"
     if a.landed:
         if not plan_file.exists():
             raise RuntimeError(f"--landed: no {plan_file}")
         landed = set(json.loads(plan_file.read_text()).get("touches", []))
+        plan_sha = json.loads(plan_file.read_text()).get("workboard")
     for src in sources:
         issues, _why, inbox, dropped = pull(src, a.max_items)
         known = {} if a.dry_run else existing_paths(src)
@@ -986,7 +1024,7 @@ def cmd_pull(a) -> int:
         else:
             commit = record_mirror(src, files, len(issues))
             print(f"{commit[:7]} {src.mirror}" if commit else f"no change on {src.mirror}")
-            code = 0 if merged_already(src) else merge_mirror(src, len(issues), landed)
+            code = 0 if merged_already(src) else merge_mirror(src, len(issues), landed, plan_sha)
             if code == 0:
                 ingest_landed(src)
             worst = max(worst, code)
@@ -1104,9 +1142,13 @@ def cmd_update(a) -> int:
     for p in paths:
         if not p.startswith("board/") or p.startswith("board/outbox/"):
             raise RuntimeError(f"not a card: {p}")
-    changed = git("status", "--porcelain", "--", *paths, cwd=WORKTREE)
-    if not changed:
-        raise RuntimeError("nothing to update: those cards have no changes")
+    if not paths and not a.replan:
+        raise RuntimeError("name the cards you edited, or --replan (no card edits: plan and push again)")
+    if paths and not a.m:
+        raise RuntimeError("say what changed: -m MSG")
+    changed = git("status", "--porcelain", "--", *paths, cwd=WORKTREE) if paths else ""
+    if paths and not changed:
+        raise RuntimeError("nothing to update: those cards have no changes (committed already? --replan)")
     plan_file = WORKTREE / "board" / "outbox" / "plan.json"
     retired = None
     if plan_file.exists():
@@ -1114,10 +1156,12 @@ def cmd_update(a) -> int:
         retired = f"board/outbox/superseded/{sha}.json"
         (WORKTREE / retired).parent.mkdir(parents=True, exist_ok=True)
         git("mv", "--", "board/outbox/plan.json", retired, cwd=WORKTREE)
-    git("add", "--", *paths, cwd=WORKTREE)
-    msg = f"board: {a.m}" + (f" (plan {retired.rsplit('/', 1)[1][:-5]} superseded)" if retired else "")
-    git("commit", "-q", "-m", f"{msg}\n\nAgent: {AGENT}", cwd=WORKTREE)
-    print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} {msg}")
+    if paths:
+        git("add", "--", *paths, cwd=WORKTREE)
+    msg = f"board: {a.m or 'replan'}" + (f" (plan {retired.rsplit('/', 1)[1][:-5]} superseded)" if retired else "")
+    if paths or retired:
+        git("commit", "-q", "-m", f"{msg}\n\nAgent: {AGENT}", cwd=WORKTREE)
+        print(f"{git('rev-parse', '--short', 'HEAD', cwd=WORKTREE)} {msg}")
     if a.no_plan:
         print("no plan rebuilt (--no-plan); the outstanding plan is retired")
     else:
@@ -1128,7 +1172,7 @@ def cmd_update(a) -> int:
         ]
         if code != 0:
             q = notify_owner(
-                f"board: a card update met a collision; plan not rebuilt ({a.m[:50]})",
+                f"board: a card update met a collision; plan not rebuilt ({(a.m or 'replan')[:50]})",
                 f"{AGENT} updated cards ({', '.join(paths)}) and retired the outstanding plan"
                 f"{' (' + retired + ')' if retired else ''}. The pull before re-planning did not merge "
                 f"cleanly (exit {code}):\n\n"
@@ -1190,8 +1234,9 @@ def main(argv=None) -> int:
     s3 = sub.add_parser("plan")
     s3.add_argument("--sources", type=Path, default=None)
     s5 = sub.add_parser("update", help="commit card edits, retire the plan, pull, plan, push (the card-update skill)")
-    s5.add_argument("paths", nargs="+", metavar="CARD")
-    s5.add_argument("-m", required=True, help="what changed, for the commit")
+    s5.add_argument("paths", nargs="*", metavar="CARD")
+    s5.add_argument("-m", help="what changed, for the commit")
+    s5.add_argument("--replan", action="store_true", help="no card edits: supersede the plan, pull, plan, push")
     s5.add_argument("--sources", type=Path, default=None)
     s5.add_argument("--no-plan", action="store_true", help="only commit and retire the plan")
     s5.add_argument("--no-push", action="store_true")
