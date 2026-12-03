@@ -1601,6 +1601,8 @@ def ref_problems(text, reg, lines=None):
                 kind = "single dash"
             elif reg.slug(key) and reg.slug(key) != have:
                 kind = "other slug"
+            elif not reg.slug(key):
+                kind = "unregistered slug"
             else:
                 continue
             out.append((i, m.start(), m.end(), m[0], key, kind))
@@ -1610,7 +1612,10 @@ def ref_problems(text, reg, lines=None):
 def problem_lines(probs, reg, where):
     for n, _a, _b, found, key, kind in probs:
         want = reg.ref(key)
-        hint = want if want else f"no slug yet: atc slug {key} --as <you>"
+        if kind == "unregistered slug":
+            hint = f"register it: atc slug {found} --as <you>"
+        else:
+            hint = want if want else f"no slug yet: atc slug {key} --as <you>"
         yield f"{where}:{n}: {kind} ref {found} -> {hint}"
 
 
@@ -1681,8 +1686,13 @@ def parse_ref(s, reg):
 
 
 def derive(reg, keys):
-    """Give every key with no slug one from its GitHub title; report the ones GitHub did not answer."""
+    """Give every key with no slug the one the notes already use for it (one slug per number), else
+    one from its GitHub title; report the ones GitHub did not answer."""
     missing = [k for k in keys if not reg.slug(k)]
+    if missing:
+        cands = harvest(read_texts(note_files()), reg)
+        assign(reg, {k: cands[k] for k in missing if k in cands})
+        missing = [k for k in missing if not reg.slug(k)]
     got = gh_many(reg.num(k) for k in missing)
     failed = []
     for k in missing:
@@ -1891,6 +1901,24 @@ def cmd_slug(args):
         sys.exit("atc: give a ref (atc slug uc#150), or --fix / --backfill")
     keys = [f"{s}#{n}" for s, n in (parse_ref(r, reg) for r in args.refs)]
     new = [k for k in keys if not reg.slug(k)]
+    for r, k in zip(args.refs, keys):  # `uc#177--interval-read`: that slug, one per number
+        m = SHORT_REF.match(r.strip())
+        given = m and re.search(r"--?([a-z0-9]+(?:-[a-z0-9]+)*)$", r.strip())
+        if not given:
+            continue
+        want, have = given[1], reg.slug(k)
+        if have == want:
+            continue
+        if have and not args.rename:
+            sys.exit(
+                f"atc: {k} has the slug {have} already (one per number); --rename to make it {want}, "
+                f"then `atc slug --fix` the notes"
+            )
+        if not chosen_slug(want) or want in reg.taken(reg.num(k)[0]):
+            sys.exit(f"atc: {want!r} is not a slug {k} can take (a few words, unused in its repo)")
+        reg.set(k, want)
+        if have:
+            new.append(k)
     failed = derive(reg, keys)
     if failed:
         sys.exit(f"atc: GitHub has no title for {', '.join(failed)} (no such number, or no read access)")
@@ -2337,6 +2365,7 @@ def main():
     )
     sl.add_argument("--dashes", action="store_true", help="rewrite <repo>#<n>-<slug> as <repo>#<n>--<slug> in PATHs")
     sl.add_argument("--dry-run", action="store_true", help="with --backfill: count, fetch nothing")
+    sl.add_argument("--rename", action="store_true", help="REF--SLUG: replace the number's registered slug")
     ib = sub.add_parser("inbox")
     ib.add_argument("name")
     ib.add_argument("--cursor", help="default inbox-NAME")

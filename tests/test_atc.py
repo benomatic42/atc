@@ -655,6 +655,20 @@ def main():
         assert "chore(tasks): slug web#7--add-x-thing" in git("log", "-2", "--format=%s")
         assert "no title" in run("slug", "web#99", "--as", "A1", ok=False, extra=senv)
         assert json.loads(run("slug", "web#7", "--json"))["url"] == "https://github.com/acme/web/issues/7"
+        # one slug per number: a hand slug for an unregistered number is refused until registered;
+        # `atc slug` adopts the slug the notes use; a second slug needs --rename
+        err = run("note", "ops", "Hand slug", "--as", "A1", stdin="see web#40--same-words-fix\n", ok=False)
+        assert "unregistered slug ref web#40--same-words-fix -> register it: atc slug web#40--same-words-fix" in err, (
+            err
+        )
+        run("note", "ops", "Hand slug", "--as", "A1", "--allow-bare", stdin="see web#40--same-words-fix\n")
+        assert run("slug", "web#40", "--as", "A1", extra=senv) == "web#40--same-words-fix\n"
+        err = run("slug", "web#40--read-same-words", "--as", "A1", ok=False, extra=senv)
+        assert "has the slug same-words-fix already" in err and "--rename" in err, err
+        assert run("slug", "web#40--read-same-words", "--rename", "--as", "A1") == "web#40--read-same-words\n"
+        assert "acme/web\t40\tread-same-words\n" in (root / "atc" / "slugs.tsv").read_text()
+        assert "same-words-fix" not in (root / "atc" / "slugs.tsv").read_text()
+        assert run("slug", "web#41--cut-off", "--as", "A1") == "web#41--cut-off\n"  # given: no GitHub call
         # --fix: stdin to stdout; --open leaves closed ones; --link makes links, not links in links
         text = "web#3, web#7 and web#8; `web#7`\n"
         out = run("slug", "--fix", "-", "--as", "A1", stdin=text, extra=senv)
