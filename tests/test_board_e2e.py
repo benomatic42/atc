@@ -658,7 +658,7 @@ def main():
         and "Version B, newer." in t.split("## Board body")[0]
         and "Version A." not in t.split("## Board body")[0]
         and "Subdomain: Azure" in t
-        and "edited after the plan" in o,
+        and "echoes the plan" in o,
     )
     code, o, _e = board("update", "--replan", "--sources", str(sf))
     plan2 = json.loads(plan_path.read_text()) if plan_path.exists() else {"ops": []}
@@ -668,6 +668,42 @@ def main():
     )
     code, o, _e = board("update", "--sources", str(sf))
     check("update with no cards and no --replan: refused", code == 1)
+
+    # 9. the owner ran a plan with a create; a card update then retires it before any --landed pull
+    (wt / "board/local/bump.md").write_text(
+        f"# Bump\n\nType: task\nBoard: new github:{R}\nStatus: TODO\nSubdomain: CustomerA\n"
+        f"Parent: github:{R}#20\n\n## tl;dr\n\nBump it.\n"
+    )
+    code, o, _e = board("update", "board/local/bump.md", "-m", "a bump card", "--sources", str(sf))
+    plan3 = json.loads(plan_path.read_text())
+    check("the plan creates the bump issue", any(op.get("capture") == "local/bump" for op in plan3["ops"]))
+    laptop_plan.write_text(plan_path.read_text())
+    builtins.input = lambda prompt="": "a"
+    try:
+        run_main(ss, ["sync-state", "--run", "--repo", str(repo), str(laptop_plan)])
+    finally:
+        builtins.input = builtins_input
+    bump = [n for n, i in GH.items() if i["title"] == "Bump"]
+    check("the owner's run made the bump issue", len(bump) == 1)
+    t = c20.read_text()  # an agent's next edit of a card the plan wrote: GitHub holds the plan's text
+    c20.write_text(t.replace("Version B, newer.", "Version C, Done.", 1))
+    code, o, _e = board("update", str(c20.relative_to(wt)), "-m", "#20: tl;dr C", "--sources", str(sf))
+    plan4 = json.loads(plan_path.read_text()) if plan_path.exists() else {"ops": []}
+    outbox = sorted(f.name for f in (wt / "board/outbox").glob("*.json"))
+    check(
+        "update after the owner ran the plan: plan landed (not superseded), bump card ingested, no second create",
+        code == 0
+        and "collision" not in o
+        and f"landed-{plan3['workboard'][:7]}.json" in outbox
+        and not (wt / "board/local/bump.md").exists()
+        and not any(op.get("capture") == "local/bump" for op in plan4["ops"])
+        and any("#20: body" in op["why"] for op in plan4["ops"])
+        and len([n for n, i in GH.items() if i["title"] == "Bump"]) == 1,
+    )
+    sup = wt / "board/outbox/superseded"
+    plan_path.rename(sup / "zzz.json")  # a plan.json retired by hand: --landed finds it in superseded/
+    code, o, _e = board("pull", "--sources", str(sf), "--landed")
+    check("--landed with no plan.json uses the newest superseded plan", "newest superseded plan" in o)
 
     # ---- sync-state allowlist ---------------------------------------------------------------
     blob = "a" * 40

@@ -436,7 +436,54 @@ def merged_already(src: Source) -> bool:
     return r.returncode == 0
 
 
-def merge_mirror(src: Source, count: int, landed: set = frozenset(), plan_sha: str | None = None) -> int:
+def resolve_plan_echo(f: str, plan_sha: str | None):
+    """A conflicted card, hunk by hunk: where GitHub's side only holds lines the card had when the
+    plan was made (GitHub echoes what the plan pushed), workboard's side wins; GitHub's changes
+    outside the conflicts come in. None if a hunk holds other GitHub lines (someone else's edit)."""
+    stages = {}
+    for n in (1, 2, 3):
+        r = subprocess.run(
+            ["git", "-C", str(WORKTREE), "show", f":{n}:{f}"], capture_output=True, text=True, check=False
+        )
+        stages[n] = r.stdout if r.returncode == 0 else ""
+    r = (
+        subprocess.run(
+            ["git", "-C", str(WORKTREE), "show", f"{plan_sha}:{f}"], capture_output=True, text=True, check=False
+        )
+        if plan_sha
+        else None
+    )
+    planned = set(r.stdout.splitlines()) if r is not None and r.returncode == 0 else set()
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for n, name in ((2, "ours"), (1, "base"), (3, "theirs")):
+            fp = Path(tmp) / name
+            fp.write_text(stages[n])
+            paths.append(str(fp))
+        out = subprocess.run(["git", "merge-file", "-p", *paths], capture_output=True, text=True, check=False).stdout
+    result, side, mine, gh = [], None, [], []
+    for line in out.splitlines(keepends=True):
+        if side is None and line.startswith("<<<<<<< "):
+            side, mine, gh = "ours", [], []
+        elif side == "ours" and line.rstrip("\n") == "=======":
+            side = "theirs"
+        elif side == "theirs" and line.startswith(">>>>>>> "):
+            if not all(x.rstrip("\n") in planned for x in gh):
+                return None
+            result += mine
+            side = None
+        elif side == "ours":
+            mine.append(line)
+        elif side == "theirs":
+            gh.append(line)
+        else:
+            result.append(line)
+    return "".join(result)
+
+
+def merge_mirror(
+    src: Source, count: int, landed: set = frozenset(), plan_sha: str | None = None, proven: bool = True
+) -> int:
     """Merge the source's mirror into workboard. `landed`: card paths a plan just pushed; a
     conflict inside them is the result of that push: GitHub's side, unless workboard changed the
     card after the plan was made (`plan_sha`): then workboard's side wins the conflicting lines
@@ -457,7 +504,7 @@ def merge_mirror(src: Source, count: int, landed: set = frozenset(), plan_sha: s
         return 0
     conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=WORKTREE, check=False)
     if conflicts and set(conflicts.splitlines()) <= set(landed):
-        theirs, ours = [], []
+        theirs, ours, real = [], [], []
         for f in conflicts.splitlines():
             edited_after = (
                 bool(plan_sha)
@@ -466,29 +513,27 @@ def merge_mirror(src: Source, count: int, landed: set = frozenset(), plan_sha: s
                 ).returncode
                 != 0
             )
-            if edited_after:
-                # per hunk: workboard's lines where both changed, GitHub's elsewhere (git merge-file --ours)
-                stages = {}
-                for n in (1, 2, 3):
-                    r2 = subprocess.run(
-                        ["git", "-C", str(WORKTREE), "show", f":{n}:{f}"], capture_output=True, text=True, check=False
-                    )
-                    stages[n] = r2.stdout if r2.returncode == 0 else ""
-                with tempfile.TemporaryDirectory() as tmp:
-                    paths = []
-                    for n, name in ((2, "ours"), (1, "base"), (3, "theirs")):
-                        fp = Path(tmp) / name
-                        fp.write_text(stages[n])
-                        paths.append(str(fp))
-                    r3 = subprocess.run(
-                        ["git", "merge-file", "-p", "--ours", *paths], capture_output=True, text=True, check=False
-                    )
-                (WORKTREE / f).write_text(r3.stdout)
-                ours.append(f)
-            else:
+            if proven and not edited_after:
                 git("checkout", "--theirs", "--", f, cwd=WORKTREE)
                 theirs.append(f)
+            else:
+                merged = resolve_plan_echo(f, plan_sha)
+                if merged is None:
+                    real.append(f)
+                    continue
+                (WORKTREE / f).write_text(merged)
+                ours.append(f)
             git("add", "--", f, cwd=WORKTREE)
+        if real:
+            git("merge", "--abort", cwd=WORKTREE, check=False)
+            print(
+                f"board: merge of {src.mirror} into {BRANCH} conflicts; aborted, nothing changed "
+                "(GitHub changed lines the plan did not write):",
+                file=sys.stderr,
+            )
+            for f in real:
+                print(f"  {f}", file=sys.stderr)
+            return 3
         git("commit", "-q", "--no-edit", cwd=WORKTREE)
         sha = git("rev-parse", "--short", "HEAD", cwd=WORKTREE)
         if theirs:
@@ -497,8 +542,8 @@ def merge_mirror(src: Source, count: int, landed: set = frozenset(), plan_sha: s
             )
         if ours:
             print(
-                f"{sha} merged {src.mirror} into {BRANCH}; edited after the plan, workboard's lines kept where both "
-                f"changed (GitHub's other changes in): {', '.join(ours)}"
+                f"{sha} merged {src.mirror} into {BRANCH}; workboard's lines kept where GitHub only "
+                f"echoes the plan (GitHub's other changes in): {', '.join(ours)}"
             )
         return 0
     git("merge", "--abort", cwd=WORKTREE, check=False)
@@ -994,9 +1039,16 @@ def cmd_pull(a) -> int:
             raise RuntimeError(f"{WORKTREE} is on {on}, not {BRANCH}; switch back before pulling")
     worst, landed, plan_sha = 0, set(), None
     plan_file = WORKTREE / "board" / "outbox" / "plan.json"
-    if a.landed:
-        if not plan_file.exists():
-            raise RuntimeError(f"--landed: no {plan_file}")
+    if a.landed and not plan_file.exists():
+        # a card update may have retired the plan the owner ran: the newest superseded one
+        old = sorted((WORKTREE / "board" / "outbox" / "superseded").glob("*.json"), key=lambda f: f.stat().st_mtime)
+        if not old:
+            raise RuntimeError(f"--landed: no {plan_file} and no superseded plan")
+        plan_file = old[-1]
+        print(f"--landed: no plan.json; using the newest superseded plan {plan_file.relative_to(WORKTREE)}")
+    if a.with_plan:  # board update: the plan it just retired may have run; its cards get --landed's merge
+        plan_file = WORKTREE / a.with_plan
+    if a.landed or a.with_plan:
         landed = set(json.loads(plan_file.read_text()).get("touches", []))
         plan_sha = json.loads(plan_file.read_text()).get("workboard")
     for src in sources:
@@ -1024,7 +1076,7 @@ def cmd_pull(a) -> int:
         else:
             commit = record_mirror(src, files, len(issues))
             print(f"{commit[:7]} {src.mirror}" if commit else f"no change on {src.mirror}")
-            code = 0 if merged_already(src) else merge_mirror(src, len(issues), landed, plan_sha)
+            code = 0 if merged_already(src) else merge_mirror(src, len(issues), landed, plan_sha, proven=bool(a.landed))
             if code == 0:
                 ingest_landed(src)
             worst = max(worst, code)
@@ -1041,14 +1093,7 @@ def cmd_pull(a) -> int:
         print()
     if a.landed and worst == 0:
         # landed means landed: every issue the plan creates must now exist (its card carries the marker)
-        plan = json.loads(plan_file.read_text())
-        made = {o["capture"] for o in plan["ops"] if o.get("capture")}
-        found = set()
-        for path in git("ls-files", "board", cwd=WORKTREE).splitlines():
-            if path.endswith(".md") and not path.startswith("board/local/"):
-                name = landed_from((WORKTREE / path).read_text())
-                if name:
-                    found.add(name)
+        made, found = plan_creates(plan_file)
         if made - found:
             missing = ", ".join(sorted(made - found))
             raise RuntimeError(
@@ -1132,6 +1177,19 @@ def publish() -> str:
     )
 
 
+def plan_creates(plan_file: Path) -> tuple[set, set]:
+    """The local cards a plan creates issues for, and those of them whose issue now exists."""
+    plan = json.loads(plan_file.read_text())
+    made = {o["capture"] for o in plan["ops"] if o.get("capture")}
+    found = set()
+    for path in git("ls-files", "board", cwd=WORKTREE).splitlines():
+        if path.endswith(".md") and not path.startswith("board/local/"):
+            name = landed_from((WORKTREE / path).read_text())
+            if name:
+                found.add(name)
+    return made, found
+
+
 def cmd_update(a) -> int:
     """Commit card edits on workboard, retire the outstanding plan, then optimistically pull, plan
     and push. A collision in the pull leaves the plan retired, files a question for the owner, and
@@ -1166,7 +1224,15 @@ def cmd_update(a) -> int:
         print("no plan rebuilt (--no-plan); the outstanding plan is retired")
     else:
         sources = a.sources or default_sources()
-        code, out = _quiet(main, ["pull", "--sources", str(sources)])
+        code, out = _quiet(main, ["pull", "--sources", str(sources)] + (["--with-plan", retired] if retired else []))
+        if code == 0 and retired:
+            made, found = plan_creates(WORKTREE / retired)
+            if made and made <= found:  # the owner ran it: landed, not superseded
+                done = f"board/outbox/landed-{Path(retired).stem}.json"
+                git("mv", "--", retired, done, cwd=WORKTREE)
+                git("commit", "-q", "-m", f"board: plan landed ({Path(done).name})\n\nAgent: {AGENT}", cwd=WORKTREE)
+                print(f"plan {Path(retired).stem} had run (its issues exist): {done}")
+                retired = done
         conflicts = [
             line.strip() for line in out.splitlines() if "conflicts; aborted" in line or line.startswith("  board/")
         ]
@@ -1227,8 +1293,10 @@ def main(argv=None) -> int:
     s.add_argument(
         "--landed",
         action="store_true",
-        help="the owner ran board/outbox/plan.json: its cards take GitHub's side on conflict",
+        help="the owner ran board/outbox/plan.json (else the newest superseded plan): its cards take "
+        "GitHub's side on conflict, unless edited after the plan",
     )
+    s.add_argument("--with-plan", help=argparse.SUPPRESS)  # board update: --landed's merge for a retired plan
     s2 = sub.add_parser("sources")
     s2.add_argument("--sources", type=Path, default=None)
     s3 = sub.add_parser("plan")
