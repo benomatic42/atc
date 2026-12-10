@@ -705,6 +705,52 @@ def main():
     code, o, _e = board("pull", "--sources", str(sf), "--landed")
     check("--landed with no plan.json uses the newest superseded plan", "newest superseded plan" in o)
 
+    sh("add", "-A", "board/outbox", cwd=wt)  # 9's hand retirement, committed as a person would
+    sh("commit", "-qm", "retire the plan by hand", cwd=wt)
+
+    # 10. a pull that fails on GitHub (an HTML error page) is no collision: one retry, then a report
+    html = "<html><head><title>Unicorn! 503</title></head><body>body { background-color: #f1f1f1 }</body></html>"
+    check("an HTML error page shortens to one line", "HTML error page (Unicorn! 503" in b.short_error(html))
+    os.environ["BOARD_RETRY_SECONDS"] = "0"
+    fails = [0]
+
+    def flaky(reader, *args):
+        if fails[0] > 0:
+            fails[0] -= 1
+            raise b.GitHubError(f"{reader} {args[0]}: {b.short_error(html)}")
+        return fake_ro(reader, *args)
+
+    b.ro = flaky
+    t = c20.read_text()
+    c20.write_text(t.replace("Version C, Done.", "Version D.", 1))
+    fails[0] = 1
+    before_q = (repo / "atc" / "TODO.md").read_text().count("Kind: question")
+    code, o, _e = board("update", str(c20.relative_to(wt)), "-m", "#20: tl;dr D", "--sources", str(sf))
+    check(
+        "one GitHub error: retried, plan rebuilt, no question",
+        code == 0
+        and plan_path.exists()
+        and "collision" not in o
+        and (repo / "atc" / "TODO.md").read_text().count("Kind: question") == before_q,
+    )
+    c20.write_text(c20.read_text().replace("Version D.", "Version E.", 1))
+    fails[0] = 2
+    code, o, _e = board("update", str(c20.relative_to(wt)), "-m", "#20: tl;dr E", "--sources", str(sf))
+    todo = (repo / "atc" / "TODO.md").read_text()
+    check(
+        "two GitHub errors: exit 4, 'pull failed twice, not a collision', card in, plan retired, no question",
+        code == 4
+        and "pull failed twice, not a collision" in o
+        and "HTML error page" in o
+        and "Version E." in sh("show", "workboard:" + str(c20.relative_to(wt)))
+        and not plan_path.exists()
+        and todo.count("Kind: question") == before_q
+        and "body { background" not in o,
+    )
+    b.ro = fake_ro
+    code, o, _e = board("update", "--replan", "--sources", str(sf))
+    check("after the GitHub error, update --replan rebuilds the plan", code == 0 and plan_path.exists())
+
     # ---- sync-state allowlist ---------------------------------------------------------------
     blob = "a" * 40
 
