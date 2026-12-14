@@ -988,6 +988,18 @@ def cmd_check(_):
     for e in entries:
         if not e.archived and e.status == "open" and e.fields.get("kind") == "question" and not question_options(e):
             print(f"style: {e.topic}/TODO.md:{e.line}: question lists no `- [n] …` options: {e.ref}")
+    # Fields the view cannot see (they hide a question or a status): style until the one-time fix of
+    # the 82 old ones (2026-12-14), then counted: change print(f"style: ...") to report(...).
+    for path in sorted(ROOT.glob("*/TODO.md")):
+        for n, msg in field_problems(path.read_text()):
+            print(f"style: {path.relative_to(ROOT)}:{n}: {msg}")
+    # Open questions under a closed parent: probably moot (reported, not counted).
+    for e in entries:
+        if e.archived or e.status != "open" or e.fields.get("kind") != "question" or not e.fields.get("parent"):
+            continue
+        p, err = resolve(e.fields["parent"], entries)
+        if not err and p.closed():
+            print(f"style: {e.topic}/TODO.md:{e.line}: open question under a closed parent (moot?): {e.ref}")
     # Refs in lines not committed yet (old text predates the rule): reported, not counted.
     if (ROOT / ".git").exists():
         for line in changed_problems()[1]:
@@ -1026,6 +1038,33 @@ def long_lines(text):
         if " " not in line[WIDTH - 1 :]:
             continue  # ends in one long token
         out.append(n)
+    return out
+
+
+def field_problems(text):
+    """(line, message) for field lines the parser drops: two fields wrapped onto one line, a field
+    block after a blank line under Status, a second Status line in one entry."""
+    out, fence, status_seen, in_fields = [], False, False, False
+    wrapped = re.compile(r"^(Status|Kind|Parent|Blocks): .*?\b(Kind|Parent|Blocks): ")
+    for n, line in enumerate(text.splitlines(), 1):
+        if FENCE.match(line):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        if HEADING.match(line):
+            status_seen, in_fields = False, False
+            continue
+        if STATUS.match(line):
+            if status_seen:
+                out.append((n, "a second `Status:` line in one entry"))
+            status_seen, in_fields = True, True
+        elif in_fields and not FIELD.match(line):
+            in_fields = False
+        if wrapped.match(line):
+            out.append((n, "two fields on one line (put each `Key:` on its own line under `Status:`)"))
+        elif status_seen and not in_fields and re.match(r"^(Kind|Parent): ", line):
+            out.append((n, "a field line apart from the block under `Status:` (no blank line between them)"))
     return out
 
 

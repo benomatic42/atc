@@ -720,6 +720,22 @@ def main():
         assert "acme/web\t32\tcant-cut-off\n" in reg, reg
         (root / "atc" / "slugs.tsv").write_text("uc#1\tno-header\n")
         assert "header" in run("slug", "uc#1", ok=False)
+        # check: field lines the parser drops, and open questions under a closed parent (style)
+        git("checkout", "atc/slugs.tsv")
+        (root / "qs").mkdir()
+        (root / "qs" / "TODO.md").write_text(
+            "# qs TODO\n\n---\n\n"
+            "## 2026-10-20: Parent work\n\nStatus: done landed\n\n"
+            "## 2026-10-21: Moot question?\n\nStatus: open\nKind: question\n"
+            "Parent: qs/2026-10-20: Parent work\n\n- [1] yes\n\n"
+            "## 2026-10-22: Wrapped fields?\n\nStatus: open\n\nKind: question Parent: qs/2026-10-20: Parent\n\n"
+            "## 2026-10-23: Two statuses\n\nStatus: done x\n\nStatus: open\n"
+        )
+        out = run("check")
+        assert "style: qs/TODO.md:9: open question under a closed parent (moot?)" in out, out
+        assert "style: qs/TODO.md:21: two fields on one line" in out, out
+        assert "style: qs/TODO.md:27: a second `Status:` line in one entry" in out, out
+        assert out.count("moot?") == 1, out  # the wrapped one is no question to the parser
     print("ok")
 
 
