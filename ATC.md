@@ -53,6 +53,9 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
 - **Every PR description gets a Codex tightening pass** after the last code change and before
   the owner pushes (astra, effort high; rule in `config/agents/AGENTS.md`). Name it in every
   fix-agent prompt; a review's PR-description feedback feeds that pass.
+- **Hand-offs carry their state** (AGENTS.md, "Hand-offs to the owner"): ATC's own reports on a PR use the
+  same state block, and every fix-agent prompt names the review gate and the push to `benomatic42`, so the
+  owner never has to ask "pushed? reviewed? status?".
 
 ## Requests from agents
 
@@ -75,6 +78,9 @@ An agent session is turn-based, so ATC waits with a command that exits on news:
    commit, and the exit wakes ATC.
 2. Read the events it printed; open the files they name.
 3. Act: relay to the user (with a pointer), prompt or spawn an agent, change claims.
+   **An answer leads somewhere:** when the owner's answers close the last open question under a work item,
+   prompt that item's agent at once with them (resume it if reaped); other answers wait up to 5 minutes so
+   related ones go together (owner 2026-11-27).
 4. Start step 1 again.
 
 The cursor keeps the place across turns and restarts, so no event is seen twice or missed. On the
@@ -160,7 +166,10 @@ When an agent is done and its output is in files:
 
 A reaped agent can still be resumed by name. Reviewers and other one-shot agents are reaped as soon
 as their report is committed, without asking: copy any repro they left in their worktree next to the
-report first, then remove their worktrees.
+report first, then remove their worktrees. Their open questions must not be orphaned: before the reap, each
+`Kind: question` they filed gets a `Parent:` on the entry of the agent that will act on the answers (the fix
+agent, the PR's agent), or ATC resumes the reviewer when they are answered. On 2026-12-14, 48 of 92 open
+questions in the delta/uc/az-related topics sat under a closed parent.
 
 ## Respawn after a stop
 
