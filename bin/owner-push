@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# owner-push WORKTREE OWNER/REPO HEAD [--allow-force]
+#
+# Print the one line the owner runs on his laptop to move a PR head (HEAD on github.com/OWNER/REPO)
+# to what the box's worktree has, by way of benomatic42. Checks, in order:
+#   1. the worktree's branch is pushed to benomatic42 at its local HEAD (ls-remote), else exit 1;
+#   2. the target head on GitHub now (ls-remote): absent -> a plain push;
+#      an ancestor of ours -> a plain push (fast-forward);
+#      anything else -> refused, unless --allow-force, then a lease on that exact sha.
+# The printed line has no placeholders, no comments and no local branch names (none of the box's
+# branches exist on the laptop), so it runs from any checkout of the repo in zsh.
+# Read-only: it fetches into the worktree's object store only (no refs are written).
+set -euo pipefail
+
+[ $# -ge 3 ] || { echo "usage: owner-push WORKTREE OWNER/REPO HEAD [--allow-force]" >&2; exit 2; }
+wt=$1 target=$2 head=$3 force=${4:-}
+cd "$wt"
+
+branch=$(git symbolic-ref --short HEAD) || { echo "❌ $wt: detached HEAD; check out the PR's head-named branch" >&2; exit 1; }
+ours=$(git rev-parse HEAD)
+fork=$(git remote get-url benomatic42)
+pushed=$(git ls-remote "$fork" "refs/heads/$branch" | cut -f1)
+if [ "$pushed" != "$ours" ]; then
+  echo "❌ benomatic42:$branch is at ${pushed:-nothing}, the worktree at $ours: push it first" >&2
+  echo "   cd $wt && git push benomatic42 refs/heads/$branch:refs/heads/$branch" >&2
+  exit 1
+fi
+
+url="https://github.com/$target.git"
+theirs=$(git ls-remote "$url" "refs/heads/$head" | cut -f1)
+lease=""
+if [ -n "$theirs" ]; then
+  git cat-file -e "$theirs^{commit}" 2>/dev/null || git fetch -q "$url" "refs/heads/$head"
+  if git merge-base --is-ancestor "$theirs" "$ours"; then
+    :
+  elif [ "$force" = "--allow-force" ]; then
+    lease="--force-with-lease=refs/heads/$head:$theirs "
+  else
+    echo "❌ $target:$head is at ${theirs:0:12}, not an ancestor of ${ours:0:12}: a force push; rerun with --allow-force if meant" >&2
+    exit 1
+  fi
+fi
+
+echo "✅ $target:$head ${theirs:+${theirs:0:12} -> }${ours:0:12} via benomatic42:$branch${lease:+ (force, leased)}" >&2
+echo "git fetch $fork refs/heads/$branch && git push ${lease}git@github.com:$target.git FETCH_HEAD:refs/heads/$head"
