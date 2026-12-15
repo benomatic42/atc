@@ -18,6 +18,9 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   the task needs host access or the web.
 - **Notify with pointers, not copies.** When an agent's output is for the user to read, say
   where it is ("read tab X", "see `reviews/<date>/<name>/report.md`"). Do not repeat it in ATC.
+  When the pointer is into CoDuck, give the direct link, to the thread when there is one:
+  `http://localhost:8090/issues/<issue>/thread/<id>` (or `/reviews/<review>/...`,
+  `/projects/<project>`). Owner 2026-12-15.
 - **Agents write and commit their own files.** Agents put their output in Markdown under
   `state/tasks`, e.g. `reviews/YYYY-MM-DD/<name>/`, and commit it by path with `atc commit`
   (rules: [SPEC.md](SPEC.md#commits)). That tree is visible from host and sandbox; screen reads
