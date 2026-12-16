@@ -22,10 +22,11 @@ in [Example: Claude Code + herdr](#example-claude-code--herdr).
   the short form the page resolves (number, not the full name), on a line of its own and not in
   a list, so that a wrap does not break it: `http://localhost:8090/issues/6/thread/311f70e0`
   (or `/reviews/<review>/...`, `/projects/<n>`). Owner 2026-12-15.
-- **Work that grows out of a CoDuck issue lives in CoDuck too.** When ATC spawns or prompts work
-  that came from a CoDuck thread, it makes the issue a child of that one (`coduck issue new -c
-  <parent>`), sets `sessions:` to the agent, and has the agent post its questions there. Owner
-  2026-12-16, after the kernel bump (from issue 6) was missing.
+- **Every agent's work item has a CoDuck issue.** At each spawn or new task, ATC makes the issue
+  (`coduck issue new`, a child of the issue it grew from when there is one, `-c <parent>`), sets
+  `sessions:` to the agent, turns on the agent's coduck-wake, and has the agent post its questions
+  there; `coduck-routes --gaps` shows none left. Owner 2026-12-16, after the kernel bump (from
+  issue 6) and four other tasks were missing.
 - **Agents write and commit their own files.** Agents put their output in Markdown under
   `state/tasks`, e.g. `reviews/YYYY-MM-DD/<name>/`, and commit it by path with `atc commit`
   (rules: [SPEC.md](SPEC.md#commits)). That tree is visible from host and sandbox; screen reads
